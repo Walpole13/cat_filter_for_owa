@@ -171,6 +171,19 @@
     return null;
   }
 
+  // Pixels to scroll so that the row at sorted position `target` gets drawn, given the
+  // sorted positions of the rows OWA draws (-1 for rows it does not know): negative to
+  // scroll up, 0 when the target lies among the drawn rows, null when it cannot tell.
+  function anchorShift(target, positions, rowHeight) {
+    const drawn = positions.filter((pos) => pos >= 0);
+    if (target < 0 || drawn.length === 0) return null;
+    const first = Math.min(...drawn);
+    const last = Math.max(...drawn);
+    if (target < first) return (target - first) * rowHeight;
+    if (target > last) return (target - last) * rowHeight;
+    return 0;
+  }
+
   const ADAPTERS = {
     // "Conversations" view.
     FindConversation: {
@@ -243,6 +256,7 @@
     isDark,
     swatches,
     mapDisplayedRows,
+    anchorShift,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.__catFilterForOwaCore = api;

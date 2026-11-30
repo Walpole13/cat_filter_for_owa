@@ -16,6 +16,7 @@ const {
   isDark,
   swatches,
   mapDisplayedRows,
+  anchorShift,
 } = require("../src/sort-core.js");
 
 const conversation = (id, categories) => ({
@@ -183,4 +184,12 @@ test("categoriesChanged spots a category added, changed or removed in a row", ()
   assert.equal(categoriesChanged([urgent], []), true, "categories removed");
   assert.equal(categoriesChanged([urgent, "#33BAB1", "#F07D88", "#FF8C00"], ["rgb(145, 10, 25)"]), false, "not every bar drawn");
   assert.equal(categoriesChanged([], []), false);
+});
+
+test("anchorShift scrolls toward a row OWA has not drawn", () => {
+  assert.equal(anchorShift(5, [20, 21, -1, 22], 80), -15 * 80);
+  assert.equal(anchorShift(30, [20, 21, 22], 80), 8 * 80);
+  assert.equal(anchorShift(21, [20, 22], 80), 0);
+  assert.equal(anchorShift(-1, [20, 21], 80), null);
+  assert.equal(anchorShift(5, [-1, -1], 80), null);
 });
