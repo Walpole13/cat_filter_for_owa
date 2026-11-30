@@ -22,6 +22,7 @@
     isDark,
     swatches,
     mapDisplayedRows,
+    anchorShift,
   } = core;
 
   const FRENCH = /^fr/i.test(document.documentElement.lang || navigator.language || "fr");
@@ -44,6 +45,9 @@
   const REFRESH_GAP_MAX_MS = 120000;
   const THEME_TTL_MS = 1000;
   const SETTLE_MS = 3000;
+  const ANCHOR_TICK_MS = 100;
+  const ANCHOR_QUIET_MS = 1200;
+  const ANCHOR_MAX_MS = 10000;
   const CALL = Symbol("cat-filter-for-owa");
   const GENERATION = Symbol("cat-filter-for-owa-generation");
   const SERVED_FOLDERS_KEPT = 3;
@@ -61,6 +65,10 @@
   // Last sorted list handed to OWA, per folder (the few most recent): row ids, groups and
   // categories by position.
   const served = new Map();
+  // Last list request OWA made for each folder, to load it again before a reload; when
+  // a sorted list was last handed to OWA.
+  const listCalls = new Map();
+  let lastServedAt = 0;
   // Category colors from OWA's master category list, by lowercase name.
   let colors = new Map();
   let colorsRequested = false;
@@ -250,8 +258,10 @@
     const paging = requestBody.Paging;
     if (!enabledFolders.has(folder) || !paging || paging.BasePoint !== "Beginning") return passThrough();
 
+    listCalls.set(folder, { action: call.action, adapter, request: parsed.request });
     serve(call.action, adapter, parsed.request)
       .then(({ slice, offset, total, rows }) => {
+        lastServedAt = Date.now();
         // Send a minimal request to get a genuine server response,
         // then replace its content with the sorted page.
         const envelope = JSON.parse(JSON.stringify(parsed.request));
@@ -844,27 +854,137 @@
     refreshFailures = listInOrder ? 0 : refreshFailures + 1;
     listInOrder = false;
     lastRefresh = Date.now();
-    lists.clear();
-    const scroller = () => document.querySelector('[role="listbox"] .scrollContainer');
-    const top = scroller() ? scroller().scrollTop : 0;
-    const focused = document.activeElement;
+    const folder = displayed;
     try {
-      await reloadList();
-      // Give the focus back (OWA's menus took it), let OWA render the reloaded list, then
-      // scroll back to where the user was.
+      // The folder is loaded before OWA asks for it: its requests are then answered
+      // from the cache, and the list stays only an instant at the top while OWA reloads it.
+      lists.clear();
+      const call = listCalls.get(folder);
+      if (call) {
+        const request = JSON.parse(JSON.stringify(call.request));
+        request.Body.Paging = { __type: "IndexedPageView:#Exchange", BasePoint: "Beginning", Offset: 0, MaxEntriesReturned: 25 };
+        await serve(call.action, call.adapter, request);
+      }
+      // The user may have started typing or switched folders meanwhile.
+      if (displayed !== folder || !canRefresh()) return;
+      const anchor = captureAnchor();
+      const focused = document.activeElement;
+      const since = Date.now();
+      if (!(await reloadList())) return;
+      // Give the focus back (OWA's menus took it).
       if (focused && focused.isConnected && focused !== document.body) focused.focus({ preventScroll: true });
-      await new Promise((resolve) => setTimeout(resolve, SETTLE_MS / 2));
-      await waitFor(() => displayed, 6000).catch(() => null);
-      if (scroller()) scroller().scrollTop = top;
+      await keepAnchor(anchor, folder, since);
+    } catch (error) {
+      console.warn("[cat-filter-for-owa] could not reload the list.", error);
     } finally {
       refreshing = false;
     }
   }
 
+  // --- Keeping the list where the user was ---
+
+  // A reload scrolls OWA's list back to the top, and the reloaded list is sorted again
+  // (new messages, recategorized ones), so restoring the scroll position in pixels lands
+  // elsewhere. Instead, a message on screen is put back at the same height.
+  let lastUserInput = 0;
+  for (const type of ["wheel", "mousedown", "keydown", "touchstart"]) {
+    document.addEventListener(type, () => (lastUserInput = Date.now()), { capture: true, passive: true });
+  }
+
+  // The element that scrolls the list: the nearest scrollable ancestor of its rows.
+  function listScroller(rows = listRows()) {
+    for (let element = rows[0] && rows[0].parentElement; element && element !== document.documentElement; element = element.parentElement) {
+      if (element.classList.contains("scrollContainer")) return element;
+      const overflow = getComputedStyle(element).overflowY;
+      if ((overflow === "auto" || overflow === "scroll") && element.scrollHeight > element.clientHeight) return element;
+    }
+    return null;
+  }
+
+  const isRowSelected = (row) => !!row.querySelector('[role="option"][aria-selected="true"]');
+
+  // The message to keep in place: the selected one if it is on screen, otherwise the
+  // first one on screen; never one that the reload is about to move (new message,
+  // categories changed).
+  function captureAnchor() {
+    const rows = listRows();
+    const scroller = listScroller(rows);
+    const mapped = mapRows(rows);
+    if (!scroller || !mapped) return null;
+    const box = scroller.getBoundingClientRect();
+    const candidates = [];
+    rows.forEach((row, i) => {
+      const pos = mapped.positions[i];
+      if (pos < 0 || mismatched.has(mapped.view.adapter.keyOf(mapped.view.rows[pos].entry))) return;
+      const rect = row.getBoundingClientRect();
+      if (!rect.height || rect.bottom <= box.top || rect.top >= box.bottom) return;
+      candidates.push({ row, rect });
+    });
+    const pick =
+      candidates.find(({ row }) => isRowSelected(row)) || candidates.find(({ rect }) => rect.top >= box.top) || candidates[0];
+    return {
+      top: scroller.scrollTop,
+      id: pick ? pick.row.getAttribute("data-convid") : null,
+      offset: pick ? pick.rect.top - box.top : 0,
+    };
+  }
+
+  // Puts the anchor back at its height. When OWA has not drawn it, scrolls toward where
+  // it sits in the sorted list, so OWA draws that part. Returns true once in place.
+  function placeAnchor(anchor) {
+    const rows = listRows();
+    const scroller = listScroller(rows);
+    if (!scroller) return false;
+    const row = anchor.id && rows.find((r) => r.getAttribute("data-convid") === anchor.id && r.getClientRects().length);
+    if (row) {
+      const shift = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchor.offset;
+      if (Math.abs(shift) >= 1) scroller.scrollTop += shift;
+      return true;
+    }
+    const mapped = mapRows(rows);
+    let shift = null;
+    if (mapped && anchor.id) {
+      const { view, positions, folder } = mapped;
+      const index = view.realOrder.indexOf(anchor.id);
+      const target = index < 0 ? -1 : view.realPositions[index];
+      const folded = new Set(collapsed[folder] || []);
+      if (target >= 0 && !folded.has(view.keys[target]) && !view.removed.has(view.adapter.keyOf(view.rows[target].entry))) {
+        const drawn = rows.filter((r, i) => positions[i] >= 0 && r.offsetHeight);
+        const rowHeight = drawn.length ? drawn.reduce((sum, r) => sum + r.offsetHeight, 0) / drawn.length : 80;
+        shift = anchorShift(target, positions, rowHeight);
+      }
+    }
+    // The anchor is gone (deleted, folded) or cannot be located: fall back to the former
+    // scroll position.
+    if (shift === null) {
+      if (Math.abs(scroller.scrollTop - anchor.top) >= 1) scroller.scrollTop = anchor.top;
+      return true;
+    }
+    // A shift of zero: the anchor is among the rows OWA is drawing, wait for it.
+    if (shift) scroller.scrollTop += shift;
+    return false;
+  }
+
+  // Keeps the anchor in place until the reloaded list is drawn and stable. Stops as
+  // soon as the user scrolls, clicks or types, or changes folders.
+  async function keepAnchor(anchor, folder, since) {
+    if (!anchor) return;
+    const deadline = Date.now() + ANCHOR_MAX_MS;
+    let placedAt = 0;
+    while (Date.now() < deadline && lastUserInput < since && (!displayed || displayed === folder)) {
+      if (placeAnchor(anchor)) placedAt = placedAt || Date.now();
+      else placedAt = 0;
+      const now = Date.now();
+      if (lastServedAt > since && now - lastServedAt > ANCHOR_QUIET_MS && placedAt && now - placedAt > ANCHOR_QUIET_MS) return;
+      await new Promise((resolve) => setTimeout(resolve, ANCHOR_TICK_MS));
+    }
+  }
+
   // Clicking the current sort twice makes OWA reload the list without changing its setting.
+  // Returns whether the list was reloaded.
   async function reloadList() {
     const opener = listOpener();
-    if (!opener) return;
+    if (!opener) return false;
     const root = document.documentElement;
     let label = null;
     root.classList.add("cfo-busy");
@@ -884,6 +1004,7 @@
       root.classList.remove("cfo-busy");
     }
     if (label) await toggleAgain(label, opener);
+    return !!label;
   }
 
   // A heading is drawn on top of its group's first row: clicking it folds the group
