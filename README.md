@@ -9,7 +9,7 @@ It blends into OWA: a **Category** entry appears in the **Filter › Sort by** m
 - OWA's date headings ("Yesterday", "Last week"…) are replaced by category headings in the category's color (the color chosen in Outlook), with the number of messages and of unread ones, kept up to date as you read;
 - clicking a heading folds or unfolds its category;
 - a message with several categories is listed under each of them;
-- a new message, a reply that brings a conversation back to the top, or a change of category is sorted into the right group: the list reloads by itself, at the same scroll position (never while you type or have a menu open);
+- a new message, a reply that brings a conversation back to the top, or a change of category is sorted into the right group: the list reloads by itself, at the same scroll position. It never reloads while you type or have a menu open, nor while you read a message, since OWA would redraw it from the top: it waits until you pick another message, or have left the page alone for a few minutes;
 - the headings follow the page's colors, including dark themes such as the one applied by the Dark Reader extension;
 - search results are left as OWA shows them; the folder is sorted by category again once the search ends;
 - everything else is OWA's own behaviour: reading pane, selection, scrolling, filters (Unread, Flagged…), Conversations or Messages view.

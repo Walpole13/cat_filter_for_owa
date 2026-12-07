@@ -48,6 +48,11 @@
   const ANCHOR_TICK_MS = 100;
   const ANCHOR_QUIET_MS = 1200;
   const ANCHOR_MAX_MS = 10000;
+  // A reload redraws the message open in the reading pane: it waits until the user moves
+  // to another message, or has left the page alone for a while.
+  const LIST_INPUT_MS = 4000;
+  const LIST_INPUT_DELAY_MS = 300;
+  const AWAY_MS = 5 * 60 * 1000;
   const CALL = Symbol("cat-filter-for-owa");
   const GENERATION = Symbol("cat-filter-for-owa-generation");
   const SERVED_FOLDERS_KEPT = 3;
@@ -479,6 +484,11 @@
   // Messages whose bars kept disagreeing with their categories after reloads.
   const mismatchStrikes = new Map();
   let mismatched = new Set();
+  // Rows on screen out of the sorted order (by row id), and the reloads that left each
+  // of them so; whether the list needs a reload.
+  const unknownStrikes = new Map();
+  let unknownRows = [];
+  let outOfOrder = false;
   // Element whose height OWA sets for the whole list, and the height OWA gave it.
   let fitted = null;
 
@@ -519,6 +529,7 @@
     document.documentElement.classList.toggle("cfo-by-category", !!mapped);
 
     if (!mapped) {
+      outOfOrder = false;
       for (const row of rows) for (const name of groupAttributes) setAttribute(row, name, null);
       removeCopies();
       unfitListHeight();
@@ -581,8 +592,16 @@
 
     // A new message, or a conversation moved to the top by a reply, sits where the date
     // sort would put it; a message whose categories changed sits in its old group. In
-    // both cases the list is reloaded to sort them in.
-    if (mapped.unknown || mismatched.size) scheduleRefresh();
+    // both cases the list is reloaded to sort them in, unless reloads already failed to
+    // place them: such a row would otherwise make the list reload over and over.
+    unknownRows = [];
+    rows.forEach((row, i) => {
+      const id = row.getAttribute("data-convid");
+      if (positions[i] >= 0) unknownStrikes.delete(id);
+      else unknownRows.push(id);
+    });
+    outOfOrder = mismatched.size > 0 || unknownRows.some((id) => (unknownStrikes.get(id) || 0) < MISMATCH_STRIKES);
+    if (outOfOrder) scheduleRefresh();
     else listInOrder = true;
   }
 
@@ -834,27 +853,34 @@
     refreshTimer = setTimeout(refresh, delay);
   }
 
-  // Never while the user types (a reply, a search) or has a menu open.
+  // Never while the user types (a reply, a search), has a menu open or reads a message.
   function canRefresh() {
     const active = document.activeElement;
     // OWA's message editor lives in an iframe: focus there means the user is writing.
     const typing = !!active && (active.isContentEditable || /^(INPUT|TEXTAREA|SELECT|IFRAME)$/.test(active.tagName));
-    return !typing && document.visibilityState === "visible" && popups().length === 0;
+    return !typing && document.visibilityState === "visible" && popups().length === 0 && !isReading();
+  }
+
+  // Reloading the list makes OWA redraw the message open in the reading pane, which then
+  // jumps back to its start. A message is being read while one is selected, unless the
+  // user is moving to another one (the reading pane changes anyway) or has been away.
+  function isReading() {
+    const now = Date.now();
+    if (now - lastListInput < LIST_INPUT_MS || now - lastActivity > AWAY_MS) return false;
+    return listRows().some(isRowSelected);
   }
 
   async function refresh() {
     refreshTimer = 0;
-    if (!displayed) return;
+    if (!displayed || !outOfOrder) return;
     if (!canRefresh()) {
       scheduleRefresh();
       return;
     }
     refreshing = true;
-    for (const key of mismatched) mismatchStrikes.set(key, (mismatchStrikes.get(key) || 0) + 1);
-    refreshFailures = listInOrder ? 0 : refreshFailures + 1;
-    listInOrder = false;
     lastRefresh = Date.now();
     const folder = displayed;
+    let retry = false;
     try {
       // The folder is loaded before OWA asks for it: its requests are then answered
       // from the cache, and the list stays only an instant at the top while OWA reloads it.
@@ -865,8 +891,16 @@
         request.Body.Paging = { __type: "IndexedPageView:#Exchange", BasePoint: "Beginning", Offset: 0, MaxEntriesReturned: 25 };
         await serve(call.action, call.adapter, request);
       }
-      // The user may have started typing or switched folders meanwhile.
-      if (displayed !== folder || !canRefresh()) return;
+      // The user may have started typing or reading, or switched folders meanwhile.
+      if (displayed !== folder) return;
+      if (!canRefresh()) {
+        retry = true;
+        return;
+      }
+      for (const key of mismatched) mismatchStrikes.set(key, (mismatchStrikes.get(key) || 0) + 1);
+      for (const id of unknownRows) unknownStrikes.set(id, (unknownStrikes.get(id) || 0) + 1);
+      refreshFailures = listInOrder ? 0 : refreshFailures + 1;
+      listInOrder = false;
       const anchor = captureAnchor();
       const focused = document.activeElement;
       const since = Date.now();
@@ -879,6 +913,19 @@
     } finally {
       refreshing = false;
     }
+    if (retry) scheduleRefresh();
+  }
+
+  // The user picks another message (click, arrow keys): a reload waiting for the reading
+  // pane to be free runs right away, once OWA has selected that message.
+  function onListInput(event) {
+    // A message row or a copy, not a heading (folding) nor the scroll bar.
+    const target = event.target instanceof Element && event.target.closest('[role="listbox"] [data-convid], [data-cfo-copy]');
+    if (!target || headingRow(event)) return;
+    lastListInput = Date.now();
+    if (!outOfOrder || refreshing || Date.now() < settledAt || Date.now() - lastRefresh < REFRESH_GAP_MS) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, LIST_INPUT_DELAY_MS);
   }
 
   // --- Keeping the list where the user was ---
@@ -887,9 +934,15 @@
   // (new messages, recategorized ones), so restoring the scroll position in pixels lands
   // elsewhere. Instead, a message on screen is put back at the same height.
   let lastUserInput = 0;
+  // Any sign of the user on the page (moving the mouse while reading counts), and their
+  // last click or key press in the list.
+  let lastActivity = Date.now();
+  let lastListInput = 0;
   for (const type of ["wheel", "mousedown", "keydown", "touchstart"]) {
-    document.addEventListener(type, () => (lastUserInput = Date.now()), { capture: true, passive: true });
+    document.addEventListener(type, () => (lastUserInput = lastActivity = Date.now()), { capture: true, passive: true });
   }
+  document.addEventListener("mousemove", () => (lastActivity = Date.now()), { capture: true, passive: true });
+  for (const type of ["mousedown", "keydown"]) document.addEventListener(type, onListInput, { capture: true, passive: true });
 
   // The element that scrolls the list: the nearest scrollable ancestor of its rows.
   function listScroller(rows = listRows()) {
